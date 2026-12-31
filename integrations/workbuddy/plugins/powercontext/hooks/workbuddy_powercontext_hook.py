@@ -125,10 +125,8 @@ def main(settings: WorkBuddyPluginSettings | None = None) -> int:
                 deadline=http_deadline,
             )
             if scope_id:
-                # Only the recall depends on a usable query. The request contract requires a
-                # query of at least one non-whitespace character, so a turn that reduces to
-                # nothing has nothing to retrieve. The Source still records what the host
-                # submitted, so capture keeps its own guard.
+                # The request contract requires a query of at least one non-whitespace character,
+                # so a turn that reduces to nothing has nothing to retrieve.
                 if query:
                     with suppress(Exception):
                         context = _recall_context(
@@ -138,14 +136,16 @@ def main(settings: WorkBuddyPluginSettings | None = None) -> int:
                             deadline=http_deadline,
                         )
 
-                if safe_prompt != prompt:
+                submitted = _submitted_text(prompt)
+                if scrub_secrets(submitted, settings.authorization) != submitted:
                     with suppress(Exception):
                         _emit_context_event("skipped", event_name="capture_source", reason="sensitive_content")
-                elif settings.capture_prompts and len(prompt) <= _MAX_SOURCE_LENGTH:
+                elif settings.capture_prompts and submitted.strip() and len(submitted) <= _MAX_SOURCE_LENGTH:
                     with suppress(Exception):
                         captured = _capture_prompt(
                             payload,
-                            prompt=prompt,
+                            prompt=submitted,
+                            submission=safe_prompt,
                             cwd=cwd,
                             scope_id=scope_id,
                             settings=settings,
@@ -248,6 +248,19 @@ def _recall_query(prompt: str) -> str:
     return bounded
 
 
+def _submitted_text(prompt: str) -> str:
+    """Return the text that this submission adds to the session.
+
+    The earlier turns in a joined prompt had their own submissions, and the blocks around the
+    turns hold the host's text and the context that PowerContext supplied. A prompt whose turn
+    cannot be read is returned complete.
+    """
+
+    turn = _last_user_query(prompt)
+    # The host can give each tag a line of its own. Those line breaks are not part of the turn.
+    return prompt if turn is None else turn.removeprefix("\n").removesuffix("\n")
+
+
 def _last_user_query(prompt: str) -> str | None:
     """Read the most recent ``<user_query>`` element that carries the host's wrapper.
 
@@ -255,6 +268,9 @@ def _last_user_query(prompt: str) -> str | None:
     opener holds the turn in hand, and where the host appends messages that carry no turn of
     their own, such as task notifications, the turn before them is the most recent one the user
     submitted.
+
+    Any other text after the element belongs to a newer message that could not be read. The
+    element then holds an earlier turn, which must not stand in for the submitted one.
     """
 
     spans = _wrapper_spans(prompt)
@@ -268,8 +284,29 @@ def _last_user_query(prompt: str) -> str | None:
             outer_opened < opened and outer_closed >= closed for outer_opened, outer_closed in reversed(spans[:index])
         ):
             continue
+        if not _only_host_blocks_follow(prompt, closed + len(_USER_QUERY_CLOSE)):
+            return None
         return prompt[opened + len(_USER_QUERY_OPEN) : closed]
     return None
+
+
+def _only_host_blocks_follow(prompt: str, index: int) -> bool:
+    """Return whether complete host blocks are all that the prompt holds from this offset on."""
+
+    index = _skip_whitespace(prompt, index)
+    while index < len(prompt):
+        opener = next((prefix for prefix in _HOST_BLOCK_OPEN_PREFIXES if prompt.startswith(prefix, index)), None)
+        if opener is None:
+            return False
+        close = f"</{opener.removeprefix('<')}>"
+        closed = prompt.find(close, index)
+        # A block can quote its own closing tag, so it ends at the first one that reaches a host boundary.
+        while closed >= 0 and not _ends_at_host_boundary(prompt, closed + len(close)):
+            closed = prompt.find(close, closed + len(close))
+        if closed < 0:
+            return False
+        index = _skip_whitespace(prompt, closed + len(close))
+    return True
 
 
 def _wrapper_spans(prompt: str) -> list[tuple[int, int]]:
@@ -306,7 +343,7 @@ def _host_wrapper_close(prompt: str, opened: int) -> int | None:
         # it. The host still closes the wrapper, so the first close that reaches a host boundary
         # is the boundary of the turn, and the text before it is what the user wrote.
         closed = _first_host_boundary_close(prompt, opened)
-    if closed is None or not _ends_at_host_boundary(prompt, closed):
+    if closed is None or not _ends_at_host_boundary(prompt, closed + len(_USER_QUERY_CLOSE)):
         return None
     return closed
 
@@ -337,16 +374,20 @@ def _first_host_boundary_close(prompt: str, opened: int) -> int | None:
 
     closed = prompt.find(_USER_QUERY_CLOSE, opened + len(_USER_QUERY_OPEN))
     while closed >= 0:
-        if _ends_at_host_boundary(prompt, closed):
+        if _ends_at_host_boundary(prompt, closed + len(_USER_QUERY_CLOSE)):
             return closed
         closed = prompt.find(_USER_QUERY_CLOSE, closed + len(_USER_QUERY_CLOSE))
     return None
 
 
-def _ends_at_host_boundary(prompt: str, closed: int) -> bool:
-    index = closed + len(_USER_QUERY_CLOSE)
+def _skip_whitespace(prompt: str, index: int) -> int:
     while index < len(prompt) and prompt[index].isspace():
         index += 1
+    return index
+
+
+def _ends_at_host_boundary(prompt: str, index: int) -> bool:
+    index = _skip_whitespace(prompt, index)
     if index == len(prompt):
         return True
     if prompt[index] != "<":
@@ -397,6 +438,7 @@ def _capture_prompt(
     payload: Mapping[str, object],
     *,
     prompt: str,
+    submission: str,
     cwd: str,
     scope_id: str,
     settings: WorkBuddyPluginSettings,
@@ -404,7 +446,8 @@ def _capture_prompt(
 ) -> Mapping[str, object]:
     session_id = _payload_identifier(payload, "session_id")
     prompt_id = _payload_identifier(payload, "prompt_id", "request_id")
-    identity = "\0".join((scope_id, session_id or "", prompt_id or "", prompt))
+    # The identity covers the complete submission: a turn that repeats an earlier one is still its own event.
+    identity = "\0".join((scope_id, session_id or "", prompt_id or "", submission))
     source_id = f"workbuddy-user-prompt:{sha256(identity.encode()).hexdigest()}"
     metadata = {
         "origin": "workbuddy",

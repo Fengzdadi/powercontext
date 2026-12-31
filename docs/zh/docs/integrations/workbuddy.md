@@ -168,6 +168,8 @@ Server 可达时，`search_memory` 与 Handoff 等 MCP 工具会出现在 WorkBu
 export POWERCONTEXT_WORKBUDDY_CAPTURE_PROMPTS=false
 ```
 
+WorkBuddy 每次提交时，都会把会话中的全部用户消息及附加的上下文拼接成一个提示词。Hook 只采集你本轮提交的内容，之前各轮已在各自提交时采集；如果无法从中识别本轮，则采集完整的提示词。含可识别凭据的一轮不会被采集，之后各轮不受影响。
+
 采集的提示词会保存为 Source 证据，后台配置了生成模型后才会进一步抽取为 Memory；显式调用 `remember_memory` 则不依赖生成模型。
 
 仅在测试场景下需要 Hook 同步等待 Source 处理完成时，可开启：

@@ -229,13 +229,17 @@ HTTPS certificate verification remains enabled.
 - The query is a reduction of the joined prompt. WorkBuddy submits every user
   message of the session joined into one prompt, so Recall reads the most recent
   `<user_query>` element the host wrapped and falls back to the bounded prompt
-  when no element carries the host's wrapper boundaries. An opening tag is a
+  when no element carries the host's wrapper boundaries, or when text other than
+  a host block follows that element. An opening tag is a
   candidate only where it starts a line and its own closing tag ends at a message
   boundary; a pair the turn quotes itself is enclosed by the turn, which is then
   the element read. A reduction is reported on stderr as a `query_reduction`
   event.
-- Capture independently posts the prompt to `POST /v1/sources/content` with
-  stable, content-addressed `source_id` values.
+- Capture independently posts the submitted turn to `POST /v1/sources/content`.
+  It reads the same element as Recall and posts the complete prompt when there is
+  none. The `source_id` is a hash that covers the complete prompt, so a turn that
+  repeats an earlier one is a separate Source, while the same prompt sent again
+  is not.
 - Recall, capture, and flush fail independently. An unavailable Server never
   blocks normal WorkBuddy work.
 - For an empty result, authentication failure, version mismatch, unavailable

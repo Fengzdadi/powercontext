@@ -78,16 +78,10 @@ def _stub_recall(
     queries: list[str],
     *,
     content: str | None = "prepared context",
-    captures: list[str] | None = None,
 ) -> None:
     def prepare(query: str, _scope: str, *, settings: object, deadline: float) -> dict[str, object]:
         queries.append(query)
         return _prepared(content)
-
-    def capture(_payload: object, *, prompt: str, **_kwargs: object) -> dict[str, object]:
-        if captures is not None:
-            captures.append(prompt)
-        return {"position": 1}
 
     monkeypatch.setattr(hook_module, "_prepare_context", prepare)
     monkeypatch.setattr(
@@ -95,7 +89,7 @@ def _stub_recall(
         "resolve_scope_id",
         lambda _cwd, **_kwargs: "git:github.com/oceanbase/powercontext",
     )
-    monkeypatch.setattr(hook_module, "_capture_prompt", capture)
+    monkeypatch.setattr(hook_module, "_capture_prompt", lambda _payload, **_kwargs: {"position": 1})
 
 
 @contextmanager
@@ -109,6 +103,38 @@ def _serve(handler: type[BaseHTTPRequestHandler]) -> Generator[str, None, None]:
         server.shutdown()
         thread.join(timeout=1)
         server.server_close()
+
+
+@contextmanager
+def _recording_server(monkeypatch: pytest.MonkeyPatch) -> Generator[list[tuple[str, dict[str, Any]]], None, None]:
+    """Answer the hook's requests, and record the path and body of each one."""
+
+    requests: list[tuple[str, dict[str, Any]]] = []
+    responses = {
+        "/v1/scope-bindings/resolve": (200, _SCOPE_BODY),
+        "/v1/context/prepare": (200, json.dumps(_prepared()).encode()),
+        "/v1/sources/content": (202, b'{"status": "accepted", "position": 1}'),
+    }
+
+    class RecordingHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            requests.append((self.path, json.loads(body)))
+            status, answer = responses[self.path]
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    with _serve(RecordingHandler) as server_url:
+        monkeypatch.setenv("POWERCONTEXT_WORKBUDDY_SERVER_URL", server_url)
+        yield requests
+
+
+def _bodies(requests: list[tuple[str, dict[str, Any]]], path: str) -> list[dict[str, Any]]:
+    return [body for requested, body in requests if requested == path]
 
 
 def test_recall_query_prefers_the_submitted_turn_over_the_joined_transcript(
@@ -290,25 +316,106 @@ def test_recall_query_extracts_only_verified_host_user_query_turn(
         assert errors == ""
 
 
-def test_capture_still_records_the_prompt_when_the_turn_reduces_to_nothing(
+def test_every_turn_of_a_long_session_is_captured_once(
     hook_module: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """The Source records what the host submitted, independent of the recall a turn can ask.
+    """The joined prompt repeats the session and outgrows one Source; each submission adds only its own turn."""
 
-    A turn that reduces to nothing has nothing to retrieve, and gating the capture on the
-    query would silently drop the Source write for it.
-    """
+    turns = ["We use pnpm.", "continue", "continue", *(f"Decision {index}" for index in range(9))]
+    prompts = ["\n".join(map(_host_message, turns[: count + 1])) for count in range(len(turns))]
+    assert len(prompts[-1]) > 200_000
 
-    prompt = "earlier context\n<user_query> </user_query>"
-    queries: list[str] = []
-    captures: list[str] = []
-    _stub_recall(hook_module, monkeypatch, queries, captures=captures)
+    with _recording_server(monkeypatch) as requests:
+        for prompt in [*prompts, prompts[-1]]:
+            _run_main(hook_module, monkeypatch, {**_payload(prompt), "cwd": str(tmp_path)})
 
-    _run_main(hook_module, monkeypatch, _payload(prompt))
+    sources = _bodies(requests, "/v1/sources/content")
+    assert [source["content"] for source in sources] == [*turns, turns[-1]]
+    identities = [source["source_id"] for source in sources]
+    # A turn with the same text is another event. The same submission sent again is not.
+    assert len(set(identities[:-1])) == len(turns)
+    assert identities[-1] == identities[-2]
 
-    assert queries == []
-    assert captures == [prompt]
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        "  indented first line\n\nlast line  ",
+        "Keep this example:\n```xml\n<user_query>example</user_query>\n```",
+    ],
+    ids=["whitespace", "quoted-tags"],
+)
+def test_capture_keeps_the_text_of_the_turn_unchanged(
+    hook_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    turn: str,
+) -> None:
+    latest = f"<system-reminder>x</system-reminder>\n<user_query>\n{turn}\n</user_query>"
+    prompt = "\n".join([_host_message("Explain SQLite backups"), latest])
+
+    with _recording_server(monkeypatch) as requests:
+        _run_main(hook_module, monkeypatch, {**_payload(prompt), "cwd": str(tmp_path)})
+
+    assert [source["content"] for source in _bodies(requests, "/v1/sources/content")] == [turn]
+
+
+@pytest.mark.parametrize(
+    "latest",
+    ["How do I configure OceanBase?", "<user_query>How do I configure OceanBase?"],
+    ids=["unmarked", "cut-off"],
+)
+def test_an_earlier_turn_never_stands_in_for_one_that_cannot_be_read(
+    hook_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    latest: str,
+) -> None:
+    """Without a readable turn, recall uses the end of the prompt and capture keeps the whole prompt."""
+
+    prompt = "\n".join([_host_message("Explain SQLite backups"), _host_message("Compare it with MySQL"), latest])
+
+    with _recording_server(monkeypatch) as requests:
+        _run_main(hook_module, monkeypatch, {**_payload(prompt), "cwd": str(tmp_path)})
+
+    (recall,) = _bodies(requests, "/v1/context/prepare")
+    assert recall["query"].endswith(latest)
+    assert [source["content"] for source in _bodies(requests, "/v1/sources/content")] == [prompt]
+
+
+def test_a_credential_stops_the_capture_of_its_own_turn_only(
+    hook_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    credential = "password=not-a-real-one-123"
+    first = _host_message(f"Test the login with {credential}")
+    second = "\n".join([first, _host_message("We deploy on Fridays only.")])
+
+    with _recording_server(monkeypatch) as requests:
+        reports = [
+            _run_main(hook_module, monkeypatch, {**_payload(prompt), "cwd": str(tmp_path)})[1]
+            for prompt in (first, second)
+        ]
+
+    assert [source["content"] for source in _bodies(requests, "/v1/sources/content")] == ["We deploy on Fridays only."]
+    assert credential not in json.dumps(requests)
+    assert ["sensitive_content" in report for report in reports] == [True, False]
+
+
+def test_a_blank_turn_is_neither_recalled_nor_captured(
+    hook_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    prompt = f"{_host_message('Explain SQLite backups')}\n{_host_message(' ')}"
+
+    with _recording_server(monkeypatch) as requests:
+        _run_main(hook_module, monkeypatch, {**_payload(prompt), "cwd": str(tmp_path)})
+
+    assert [path for path, _ in requests] == ["/v1/scope-bindings/resolve"]
 
 
 @pytest.mark.parametrize(
@@ -332,27 +439,7 @@ def test_prompt_recall_and_capture_are_switched_separately(
     paths: list[str],
     context: str,
 ) -> None:
-    requests: list[str] = []
-    responses = {
-        "/v1/scope-bindings/resolve": (200, _SCOPE_BODY),
-        "/v1/context/prepare": (200, json.dumps(_prepared()).encode()),
-        "/v1/sources/content": (202, b'{"status": "accepted", "position": 1}'),
-    }
-
-    class RecordingHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            requests.append(self.path)
-            status, body = responses[self.path]
-            self.send_response(status)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    with _serve(RecordingHandler) as server_url:
-        monkeypatch.setenv("POWERCONTEXT_WORKBUDDY_SERVER_URL", server_url)
+    with _recording_server(monkeypatch) as requests:
         for name, value in environment.items():
             monkeypatch.setenv(f"POWERCONTEXT_WORKBUDDY_{name}", value)
         output, errors = _run_main(
@@ -361,7 +448,7 @@ def test_prompt_recall_and_capture_are_switched_separately(
             {**_payload(_host_message("Which service owns the retry budget?")), "cwd": str(tmp_path)},
         )
 
-    assert requests == paths
+    assert [path for path, _ in requests] == paths
     assert json.loads(output)["hookSpecificOutput"]["additionalContext"] == context
     if not context:
         assert errors == ""

@@ -102,6 +102,9 @@ configuration. Evaluate another model as a separate experiment, never substitute
 
 ## What is actually executed
 
+The WorkBuddy hook captures the submitted turn. This harness instead passes each complete joined prompt to
+`_capture_prompt()`, so the control arm shows what capturing the whole prompt does.
+
 The existing WorkBuddy `_capture_prompt()` constructs the Source identity and metadata. Only its network transport is
 adapted to a real ASGI TestClient. Each case goes through `/v1/sources/content` twice to check idempotency, then a
 file-backed SQLite repository readback. The raw captured text must match byte for byte. The registered

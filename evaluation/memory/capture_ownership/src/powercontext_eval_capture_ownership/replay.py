@@ -212,6 +212,7 @@ def capture(client: Any, hook: Any, case: Case, scope_id: str) -> dict[str, Any]
         return hook._capture_prompt(
             {"session_id": "capture-ownership", "prompt_id": case.case_id},
             prompt=case.prompt,
+            submission=case.prompt,
             cwd="/synthetic/workspace",
             scope_id=scope_id,
             settings=None,

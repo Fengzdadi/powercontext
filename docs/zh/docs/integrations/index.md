@@ -86,7 +86,7 @@ powercontext setup
 | Claude Code | `UserPromptSubmit` 文本 | `POWERCONTEXT_CLAUDE_CAPTURE_PROMPTS=false` 或 setup `--no-capture-prompts` |
 | Codex | `UserPromptSubmit` 文本 | `POWERCONTEXT_CODEX_CAPTURE_PROMPTS=false` |
 | DSH | 每轮模型调用前消息中的用户文本 | `POWERCONTEXT_DSH_CAPTURE_PROMPTS=false` |
-| WorkBuddy | 宿主提交的拼接 prompt 文本 | `POWERCONTEXT_WORKBUDDY_CAPTURE_PROMPTS=false` |
+| WorkBuddy | `UserPromptSubmit` 文本中本轮提交的部分（宿主会拼接会话的全部用户消息）；无法识别本轮时为完整文本 | `POWERCONTEXT_WORKBUDDY_CAPTURE_PROMPTS=false` |
 | OpenCode | 用户文本部分，排除 synthetic 部分 | `POWERCONTEXT_OPENCODE_CAPTURE_PROMPTS=false` |
 | Pi | `before_agent_start` prompt | `POWERCONTEXT_PI_CAPTURE_PROMPTS=false` |
 | OpenClaw | `agent_end` 和 `before_compaction` 时的最新用户文本 | 插件配置 `autoCapture=false` |

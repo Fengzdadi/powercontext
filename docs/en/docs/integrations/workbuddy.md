@@ -203,6 +203,12 @@ when the current work must not be recorded:
 export POWERCONTEXT_WORKBUDDY_CAPTURE_PROMPTS=false
 ```
 
+WorkBuddy joins all user messages of the session, and the context added to them,
+into the prompt of every submission. The hook captures only the turn that you
+submit: the earlier turns were captured with their own submissions. If it cannot
+tell that turn from the rest, it captures the complete prompt. A turn that
+contains a recognized credential is not captured, and the turns after it are.
+
 Captured prompts become Source evidence. Turning capture on does not guarantee
 automatic Memory extraction; that requires a configured generation model.
 Explicit `remember_memory` calls do not require a model.

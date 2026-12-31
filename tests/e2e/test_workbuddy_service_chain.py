@@ -118,10 +118,12 @@ def test_workbuddy_hook_and_mcp_share_one_service_configuration(
         environment = _workbuddy_environment(base_url, authorization=authorization)
         scope_id = _resolve_default_scope(base_url, authorization=authorization)
 
+        first_turn = "Remember the WorkBuddy project context service."
+        second_turn = "Which service chain should WorkBuddy use?"
         captured = _run_hook(
             command,
             environment=environment,
-            prompt="Remember the WorkBuddy project context service.",
+            prompt=_joined_prompt(first_turn),
             prompt_id="prompt-1",
         )
         captured_context = json.loads(captured.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -131,13 +133,17 @@ def test_workbuddy_hook_and_mcp_share_one_service_configuration(
         recalled = _run_hook(
             command,
             environment=environment,
-            prompt="Which service chain should WorkBuddy use?",
+            prompt=_joined_prompt(first_turn, second_turn),
             prompt_id="prompt-2",
         )
         context = json.loads(recalled.stdout)["hookSpecificOutput"]["additionalContext"]
         envelope = json.loads(context.splitlines()[-2])
         assert envelope["items"][0]["content"] == "Use the WorkBuddy service chain for project context."
         assert AUTH_TOKEN not in recalled.stderr
+        captured_texts = _captured_texts(
+            base_url, scope_id, authorization=AUTHORIZATION if authentication_enabled else None
+        )
+        assert captured_texts == {first_turn, second_turn}
 
         if authentication_enabled:
             rejected = _run_hook(
@@ -222,6 +228,23 @@ def _resolve_default_scope(base_url: str, *, authorization: str | None) -> str:
     scope_id = response.json()["scope_id"]
     assert isinstance(scope_id, str)
     return scope_id
+
+
+def _joined_prompt(*turns: str) -> str:
+    """Join the user messages of a session as WorkBuddy submits them."""
+
+    return "\n".join(
+        f"<system-reminder>\nHost context.\n</system-reminder>\n<user_query>\n{turn}\n</user_query>" for turn in turns
+    )
+
+
+def _captured_texts(base_url: str, scope_id: str, *, authorization: str | None) -> set[str]:
+    headers = {} if authorization is None else {"Authorization": authorization}
+    journal = f"/v1/scopes/{scope_id}/sources"
+    with HttpClient(base_url=base_url, headers=headers) as client:
+        items = client.get(journal).raise_for_status().json()["items"]
+        records = [client.get(f"{journal}/{item['source_type']}/{item['source_id']}") for item in items]
+    return {record.raise_for_status().json()["content"] for record in records}
 
 
 def _run_hook(
